@@ -179,8 +179,11 @@ def main(args: list[str] | None = None) -> None:
     rclpy.init(args=args)
     controller = None
     try:
+        print("Initalizing arm hardware")
         hardware = ArmHardware()
+        print("Connecting arm hardware")
         hardware.connect()
+        print("Connection successful")
         controller = ArmController(hardware)
         rclpy.spin(controller)
     except (KeyboardInterrupt, ExternalShutdownException):
