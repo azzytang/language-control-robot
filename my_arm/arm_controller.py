@@ -73,10 +73,8 @@ class ArmController(Node):
         select might be idx 10 start might be idx 11
         left shoulder might be idx 6, right idx 7
 
-        msg.axes = [leftx, lefty, rightx, righty, triggerleft, triggerright]
-        msg.buttons = [a, b, x, y, select, guide, start, leftstick, rightstick,
-                       leftshoulder, rightshoulder, dpad_up, dpad_down, dpad_left,
-                       dpad_right, misc1, paddle1, paddle2, paddle3, paddle4, touchpad]
+        msg.axes = [leftx, lefty, rightx, righty, triggerright, triggerleft, dpad_x, dpad_y]
+        Button indices: A/B 0/1, X/Y 3/4, LB/RB 6/7, Select/Start 10/11.
         """
         self.controller_buttons = msg.buttons
         self.controller_axes = msg.axes
@@ -87,13 +85,18 @@ class ArmController(Node):
 
     def control_loop(self) -> None:
         if self.controller_axes and self.controller_buttons:
+            if len(self.controller_axes) < 8 or len(self.controller_buttons) < 12:
+                return
+
             joint_angles = self._hardware.get_joint_angles()
 
-            left_x, left_y, right_x, right_y, trigger_l, trigger_r = self.controller_axes
-            a, b, x, y = self.controller_buttons[:4] 
-            select, start = self.controller_buttons[4], self.controller_buttons[6]
-            shoulder_l, shoulder_r = self.controller_buttons[9], self.controller_buttons[10]
-            dpad_up, dpad_down, dpad_left, dpad_right = self.controller_buttons[11:15]
+            left_x, left_y, right_x, right_y = self.controller_axes[:4]
+            trigger_r, trigger_l = self.controller_axes[4:6]
+            dpad_x, dpad_y = self.controller_axes[6:8]
+            a, b = self.controller_buttons[:2]
+            x, y = self.controller_buttons[3:5]
+            shoulder_l, shoulder_r = self.controller_buttons[6:8]
+            select, start = self.controller_buttons[10:12]
 
 
             target_joint_angles = list(joint_angles)
@@ -104,44 +107,42 @@ class ArmController(Node):
             # joint 1
             if left_x > self.JOYSTICK_TRESH:
                 target_joint_angles[0] += 1
-            if left_x < self.JOYSTICK_TRESH * -1:
+            elif left_x < -self.JOYSTICK_TRESH:
                 target_joint_angles[0] -= 1
 
             # joint 2
             if left_y > self.JOYSTICK_TRESH:
                 target_joint_angles[1] += 1
-            if left_y < self.JOYSTICK_TRESH * -1:
+            elif left_y < -self.JOYSTICK_TRESH:
                 target_joint_angles[1] -= 1
             
 
             # joint 4
             if right_x > self.JOYSTICK_TRESH:
                 target_joint_angles[3] += 1
-            if right_x < self.JOYSTICK_TRESH * -1:
+            elif right_x < -self.JOYSTICK_TRESH:
                 target_joint_angles[3] -= 1
 
             # joint 3
             if right_y > self.JOYSTICK_TRESH:
                 target_joint_angles[2] += 1
-            if right_y < self.JOYSTICK_TRESH * -1:
+            elif right_y < -self.JOYSTICK_TRESH:
                 target_joint_angles[2] -= 1
 
             # joint 5
-            if dpad_down:
+            if dpad_y > 0:
+                target_joint_angles[4] += 1
+            elif dpad_y < 0:
                 target_joint_angles[4] -= 1
 
-            if dpad_up:
-                target_joint_angles[4] += 1
-
             # joint 6
-            if dpad_left:
+            if dpad_x > 0:
                 target_joint_angles[5] -= 1
-
-            if dpad_right:
+            elif dpad_x < 0:
                 target_joint_angles[5] += 1
 
             # update speed
-            if trigger_l:
+            if trigger_l < 0:
                 if self.speed < 100:
                     self.speed += 1
                     print(f"SPEED INC: {self.speed}")
@@ -178,7 +179,9 @@ def main(args: list[str] | None = None) -> None:
     rclpy.init(args=args)
     controller = None
     try:
-        controller = ArmController()
+        hardware = ArmHardware()
+        hardware.connect()
+        controller = ArmController(hardware)
         rclpy.spin(controller)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
