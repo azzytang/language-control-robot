@@ -11,6 +11,7 @@ from sensor_msgs.msg import Joy
 class ArmController(Node):
 
     def __init__(self, hardware: ArmHardware | None = None) -> None:
+        print("initializing arm controller")
         super().__init__('arm_controller')
         self._hardware = hardware if hardware is not None else ArmHardware()
         self.publisher_ = self.create_publisher(JointState, 'joint_states', 10)
@@ -24,7 +25,7 @@ class ArmController(Node):
         self.JOYSTICK_TRESH = 0.2 # basically joystick sensitivity, higher -> less sensitive, lower -> more
         self.ANGLE_INCREMENT = 1 # controls how smooth movement is
         # later iteration could prob instead account for how far joysticks are and use speed to control how smooth movement is
-
+        print("initalization success")
 
 
     def joint_command_callback(self, msg: JointState) -> None:
@@ -84,6 +85,7 @@ class ArmController(Node):
         
 
     def control_loop(self) -> None:
+        print("control loop running")
         if self.controller_axes and self.controller_buttons:
             if len(self.controller_axes) < 8 or len(self.controller_buttons) < 12:
                 return
