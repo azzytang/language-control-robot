@@ -89,6 +89,10 @@ class ArmController(Node):
         print("control loop running")
         if self.controller_axes and self.controller_buttons:
             if len(self.controller_axes) < 8 or len(self.controller_buttons) < 12:
+                print(
+                    f"Skipping joystick input with {len(self.controller_axes)} axes and "
+                    f"{len(self.controller_buttons)} buttons. Expected at least 8 and 12."
+                )
                 return
 
             joint_angles = self._hardware.get_joint_angles()
@@ -158,6 +162,7 @@ class ArmController(Node):
                 else:
                     print("UNABLE TO DEC SPEED, SPEED IS 0")
 
+            print(f"Measured {joint_angles} -> target {target_joint_angles} at speed {self.speed}")
             self._hardware.set_joint_angles(target_joint_angles, self.speed)
 
 
