@@ -1,5 +1,191 @@
-def main():
-    print('Hi from my_arm.')
+from typing import Sequence
+
+from my_arm.arm_hardware import ArmHardware
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+from sensor_msgs.msg import Joy
+
+
+class ArmController(Node):
+
+    def __init__(self, hardware: ArmHardware | None = None) -> None:
+        super().__init__('arm_controller')
+        self._hardware = hardware if hardware is not None else ArmHardware()
+        self.publisher_ = self.create_publisher(JointState, 'joint_states', 10)
+        self.controller_subscription = self.create_subscription(Joy , 'joy', self.joystick_callback, 10)
+        timer_period = 0.5
+        self.timer = self.create_timer(timer_period, self.control_loop)
+        self.controller_axes = None
+        self.controller_buttons = None
+        self.speed = 20 # speed of arm from 0 to 100 (mm/s)
+
+        self.JOYSTICK_TRESH = 0.2 # basically joystick sensitivity, higher -> less sensitive, lower -> more
+        self.ANGLE_INCREMENT = 1 # controls how smooth movement is
+        # later iteration could prob instead account for how far joysticks are and use speed to control how smooth movement is
+
+
+
+    def joint_command_callback(self, msg: JointState) -> None:
+        pass
+
+    def joystick_callback(self, msg: Joy) -> None:
+        # use subscriber, decide which button and axes correspond to what movement
+        """
+           ____[ L1 / L2 ]_____________[ R1 / R2 ]____
+        .-'                                           '-.
+      .'        +---+                                    '.
+     /       +--+ ^ +--+   [SEL] [START]        (Y)        \
+    /        | <  +  > |                     (X)   (B)      \
+   |         +--+ v +--+                        (A)          |
+   |            +---+                                        |
+   |                 .-----.       .-----.                   |
+   |                /       \     /       \                  |
+   |               |   LS    |   |   RS    |                 |
+   |                \       /     \       /                  |
+   |                 '-----'       '-----'                   |
+    \                  ________________                     /
+     \              .-'                '-.                 /
+      '.          .'                      '.             .'
+        '-.____.-'                          '-._______.-'
+
+        LS up/down       => joint 2 (shoulder)
+        LS right/left    => joint 1 (base)
+        RS up/down       => joint 3 (elbow)
+        RS right/left    => joint 4 (wrist)
+        D pad up/down    => joint 5 (wrist)
+        D pad right/left => joint 6 (wrist)
+        L1               => speed dec.
+        L2               => speed inc.
+        SEL              => return to home pos
+        Y
+        X
+        A
+        B
+        
+        joysticks vals -1 to 1 (left is pos)
+        trigger left and trigger right might be flipped need to test w code
+        triggers start at 1 and range to -1 depending on pressure
+        axes might return 8 vals?
+        x might be at index 3 and y at index 4
+        dpads might be axes. x is idx 6, y is idx 7. -1 is right/down 1 is left/up
+        select might be idx 10 start might be idx 11
+        left shoulder might be idx 6, right idx 7
+
+        msg.axes = [leftx, lefty, rightx, righty, triggerleft, triggerright]
+        msg.buttons = [a, b, x, y, select, guide, start, leftstick, rightstick,
+                       leftshoulder, rightshoulder, dpad_up, dpad_down, dpad_left,
+                       dpad_right, misc1, paddle1, paddle2, paddle3, paddle4, touchpad]
+        """
+        self.controller_buttons = msg.buttons
+        self.controller_axes = msg.axes
+        print(self.controller_buttons)
+        print(self.controller_axes)
+
+        
+
+    def control_loop(self) -> None:
+        if self.controller_axes and self.controller_buttons:
+            joint_angles = self._hardware.get_joint_angles()
+
+            left_x, left_y, right_x, right_y, trigger_l, trigger_r = self.controller_axes
+            a, b, x, y = self.controller_buttons[:4] 
+            select, start = self.controller_buttons[4], self.controller_buttons[6]
+            shoulder_l, shoulder_r = self.controller_buttons[9], self.controller_buttons[10]
+            dpad_up, dpad_down, dpad_left, dpad_right = self.controller_buttons[11:15]
+
+
+            target_joint_angles = list(joint_angles)
+
+            # use curr angles and controller vals to get target joint angles (do i even need to validate the angle tho bc it auto does it for me??)
+            # for now dont scale traj with how far the joy stick is
+
+            # joint 1
+            if left_x > self.JOYSTICK_TRESH:
+                target_joint_angles[0] += 1
+            if left_x < self.JOYSTICK_TRESH * -1:
+                target_joint_angles[0] -= 1
+
+            # joint 2
+            if left_y > self.JOYSTICK_TRESH:
+                target_joint_angles[1] += 1
+            if left_y < self.JOYSTICK_TRESH * -1:
+                target_joint_angles[1] -= 1
+            
+
+            # joint 4
+            if right_x > self.JOYSTICK_TRESH:
+                target_joint_angles[3] += 1
+            if right_x < self.JOYSTICK_TRESH * -1:
+                target_joint_angles[3] -= 1
+
+            # joint 3
+            if right_y > self.JOYSTICK_TRESH:
+                target_joint_angles[2] += 1
+            if right_y < self.JOYSTICK_TRESH * -1:
+                target_joint_angles[2] -= 1
+
+            # joint 5
+            if dpad_down:
+                target_joint_angles[4] -= 1
+
+            if dpad_up:
+                target_joint_angles[4] += 1
+
+            # joint 6
+            if dpad_left:
+                target_joint_angles[5] -= 1
+
+            if dpad_right:
+                target_joint_angles[5] += 1
+
+            # update speed
+            if trigger_l:
+                if self.speed < 100:
+                    self.speed += 1
+                    print(f"SPEED INC: {self.speed}")
+                else:
+                    print("UNABLE TO INC SPEED, SPEED IS 100")
+            if shoulder_l:
+                if self.speed > 0:
+                    self.speed -= 1
+                    print(f"SPEED DEC: {self.speed}")
+                else:
+                    print("UNABLE TO DEC SPEED, SPEED IS 0")
+
+            self._hardware.set_joint_angles(target_joint_angles, self.speed)
+
+
+    def publish_joint_states(self, joint_angles_rad: Sequence[float]) -> None:
+        """Publish the six measured positions in radians on ``joint_states``."""
+        # TODO: Publish a timestamped JointState with matching joint names and positions.
+        
+        raise NotImplementedError
+
+    def validate_joint_limits(self, joint_angles_rad: Sequence[float]) -> bool:
+        """Return whether all six positions are finite and within configured limits."""
+        # TODO: Check each position in radians against its configured joint bounds.
+        raise NotImplementedError
+
+    def emergency_stop(self) -> None:
+        """Latch a software stop and request a stop from the hardware interface."""
+        # TODO: Inhibit further motion, discard pending inputs, and call ArmHardware.stop().
+        raise NotImplementedError
+
+
+def main(args: list[str] | None = None) -> None:
+    rclpy.init(args=args)
+    controller = None
+    try:
+        controller = ArmController()
+        rclpy.spin(controller)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if controller is not None:
+            controller.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
