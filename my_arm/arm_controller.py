@@ -1,3 +1,5 @@
+from math import copysign
+from math import isfinite
 from typing import Sequence
 
 from my_arm.arm_hardware import ArmHardware
@@ -16,15 +18,14 @@ class ArmController(Node):
         self._hardware = hardware if hardware is not None else ArmHardware()
         self.publisher_ = self.create_publisher(JointState, 'joint_states', 10)
         self.controller_subscription = self.create_subscription(Joy , 'joy', self.joystick_callback, 10)
-        timer_period = 0.5
+        timer_period = 0.25
         self.timer = self.create_timer(timer_period, self.control_loop)
         self.controller_axes = None
         self.controller_buttons = None
         self.speed = 20 # speed of arm from 0 to 100 (mm/s)
 
         self.JOYSTICK_TRESH = 0.2 # basically joystick sensitivity, higher -> less sensitive, lower -> more
-        self.ANGLE_INCREMENT = 1 # controls how smooth movement is
-        # later iteration could prob instead account for how far joysticks are and use speed to control how smooth movement is
+        self.ANGLE_INCREMENT = 1.0  # Degrees per tick at full stick deflection or on the D-pad.
         print("initalization success")
 
 
@@ -83,7 +84,14 @@ class ArmController(Node):
         print(self.controller_buttons)
         print(self.controller_axes)
 
-        
+    def _stick_increment(self, axis_value: float) -> float:
+        magnitude = abs(axis_value)
+        if not isfinite(magnitude) or magnitude <= self.JOYSTICK_TRESH:
+            return 0.0
+
+        active_range = 1.0 - self.JOYSTICK_TRESH
+        deflection = (min(magnitude, 1.0) - self.JOYSTICK_TRESH) / active_range
+        return copysign(deflection * self.ANGLE_INCREMENT, axis_value)
 
     def control_loop(self) -> None:
         print("control loop running")
@@ -108,45 +116,22 @@ class ArmController(Node):
 
             target_joint_angles = list(joint_angles)
 
-            # use curr angles and controller vals to get target joint angles (do i even need to validate the angle tho bc it auto does it for me??)
-            # for now dont scale traj with how far the joy stick is
-
-            # joint 1
-            if left_x > self.JOYSTICK_TRESH:
-                target_joint_angles[0] += 1
-            elif left_x < -self.JOYSTICK_TRESH:
-                target_joint_angles[0] -= 1
-
-            # joint 2
-            if left_y > self.JOYSTICK_TRESH:
-                target_joint_angles[1] += 1
-            elif left_y < -self.JOYSTICK_TRESH:
-                target_joint_angles[1] -= 1
-            
-
-            # joint 4
-            if right_x > self.JOYSTICK_TRESH:
-                target_joint_angles[3] += 1
-            elif right_x < -self.JOYSTICK_TRESH:
-                target_joint_angles[3] -= 1
-
-            # joint 3
-            if right_y > self.JOYSTICK_TRESH:
-                target_joint_angles[2] += 1
-            elif right_y < -self.JOYSTICK_TRESH:
-                target_joint_angles[2] -= 1
+            target_joint_angles[0] += self._stick_increment(left_x)
+            target_joint_angles[1] += self._stick_increment(left_y)
+            target_joint_angles[2] += self._stick_increment(right_y)
+            target_joint_angles[3] += self._stick_increment(right_x)
 
             # joint 5
             if dpad_y > 0:
-                target_joint_angles[4] += 1
+                target_joint_angles[4] += self.ANGLE_INCREMENT
             elif dpad_y < 0:
-                target_joint_angles[4] -= 1
+                target_joint_angles[4] -= self.ANGLE_INCREMENT
 
             # joint 6
             if dpad_x > 0:
-                target_joint_angles[5] -= 1
+                target_joint_angles[5] -= self.ANGLE_INCREMENT
             elif dpad_x < 0:
-                target_joint_angles[5] += 1
+                target_joint_angles[5] += self.ANGLE_INCREMENT
 
             # update speed
             if trigger_l < 0:
