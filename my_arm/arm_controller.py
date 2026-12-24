@@ -79,6 +79,7 @@ class ArmController(Node):
         """
         self.controller_buttons = msg.buttons
         self.controller_axes = msg.axes
+        print("joystick callback")
         print(self.controller_buttons)
         print(self.controller_axes)
 
