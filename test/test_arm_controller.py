@@ -33,17 +33,29 @@ class TestJogTiming(TestCase):
 
     def test_steady_jog_spaces_queries_after_writes_and_limits_lead(self):
         writes = []
+        delays = iter([0.029, 0.035, 0.041, 0.035, 0.035] * 2)
 
         def read():
             if writes:
-                self.assertAlmostEqual(self.now - writes[-1], 0.05)
-            self.now += 0.035
+                self.assertAlmostEqual(self.now - writes[-1], 0.06)
+            self.now += next(delays)
             return (0.0,) * 6
 
+        def send(angles, speed):
+            if writes:
+                self.assertGreaterEqual(self.now - writes[-1], 0.05999)
+            self.now += 0.001
+            writes.append(self.now)
+
         self.arm.get_joint_angles.side_effect = read
-        self.arm.set_joint_angles.side_effect = lambda angles, speed: writes.append(self.now)
-        for i in range(1, 21):
-            self.tick(i)
+        self.arm.set_joint_angles.side_effect = send
+        with patch.object(self.node.timer, 'reset') as reset:
+            for _ in range(20):
+                self.now += self.node.CONTROL_PERIOD_SEC
+                self.node.joystick_callback(Joy(axes=[1.0] + [0.0] * 7, buttons=[0] * 12))
+                self.node.control_loop()
+                reset.assert_called_once()
+                reset.reset_mock()
         self.assertEqual(len(writes), 20)
         self.assertEqual(self.arm.get_joint_angles.call_count, 10)
         self.assertEqual(self.arm.set_joint_angles.call_args.args[0][0], 3.0)
@@ -55,7 +67,7 @@ class TestJogTiming(TestCase):
         self.arm.get_joint_angles.assert_called_once()
         self.arm.get_joint_angles.return_value = (10.0,) * 6
         self.tick(3)
-        self.assertAlmostEqual(self.arm.set_joint_angles.call_args.args[0][0], 10.06)
+        self.assertAlmostEqual(self.arm.set_joint_angles.call_args.args[0][0], 10.0864)
 
     def test_95_ms_read_skips_catch_up_and_forces_fresh_feedback(self):
         def read():
@@ -75,7 +87,7 @@ class TestJogTiming(TestCase):
         self.arm.get_joint_angles.return_value = (2.0,) * 6
         self.tick(2, -1.0, 0.0)
         angles = self.arm.set_joint_angles.call_args.args[0]
-        self.assertAlmostEqual(angles[0], 1.94)
+        self.assertAlmostEqual(angles[0], 1.9136)
         self.assertEqual(angles[1], 2.0)
 
     def test_stale_cache_stops_until_neutral(self):

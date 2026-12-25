@@ -19,7 +19,8 @@ from sensor_msgs.msg import Joy
 
 
 class ArmController(Node):
-    CONTROL_PERIOD_SEC = 0.05
+    CONTROL_PERIOD_SEC = 0.06
+    MAX_JOG_STEP_SEC = 0.10
     FEEDBACK_EVERY_TICKS = 2
     MAX_FEEDBACK_AGE_SEC = 0.15
     JOY_TIMEOUT_SEC = 0.5
@@ -53,7 +54,7 @@ class ArmController(Node):
         self._target_joint_angles: list[float] | None = None
         self._active_joints: set[int] = set()
         self._jog_velocities = [0.0] * len(self.JOINT_LIMITS_DEG)
-        self._last_tick_at: float | None = None
+        self._last_command_at: float | None = None
         self._serial_timings: dict[str, float] = {}
         self._next_speed_change_at = 0.0
         self.speed = 20  # Device speed setting from 1 to 100.
@@ -164,6 +165,7 @@ class ArmController(Node):
         """Discard the targets and retry a stop if serial I/O fails."""
         self._stop_pending = self._stop_pending or bool(self._active_joints) or force
         self._feedback = None
+        self._last_command_at = None
         self._target_joint_angles = None
         self._active_joints.clear()
         self._jog_velocities = [0.0] * len(self.JOINT_LIMITS_DEG)
@@ -182,8 +184,8 @@ class ArmController(Node):
     def _motion_fault(self, reason: str, *, force_stop: bool = False) -> None:
         """Require a fresh neutral input before accepting another jog."""
         self._waiting_for_neutral = True
-        self.get_logger().warning(reason, throttle_duration_sec=2.0)
         self._stop_jogging(force=force_stop)
+        self.get_logger().warning(reason, throttle_duration_sec=2.0)
 
     def _fresh_joy(self) -> Joy | None:
         """Read the latest compatible gamepad sample before it expires."""
@@ -261,13 +263,8 @@ class ArmController(Node):
         """Run a control tick and report when serial work overruns the timer."""
         started_at = monotonic()
         self._serial_timings.clear()
-        elapsed = self.CONTROL_PERIOD_SEC
-        if self._last_tick_at is not None:
-            # A slow serial operation must not produce a larger position step.
-            elapsed = min(elapsed, started_at - self._last_tick_at)
-        self._last_tick_at = started_at
         try:
-            self._run_control_tick(elapsed)
+            self._run_control_tick()
         finally:
             elapsed = monotonic() - started_at
             timings = ', '.join(
@@ -288,7 +285,11 @@ class ArmController(Node):
             with self._time_serial_call('get_angles'):
                 angles = self._hardware.get_joint_angles()
         except OSError as error:
-            self._motion_fault(f'Arm feedback failed: {error}')
+            context = 'initial read'
+            if self._last_command_at is not None:
+                gap = started_at - self._last_command_at
+                context = f'read started {gap * 1000:.0f} ms after send_angles'
+            self._motion_fault(f'Arm feedback failed: {error} ({context})')
             return
         if monotonic() - started_at >= self.MAX_FEEDBACK_AGE_SEC:
             self._motion_fault('Arm feedback took too long. Center the controls to resume.')
@@ -300,8 +301,8 @@ class ArmController(Node):
         self._feedback_at = started_at
         self._ticks_since_feedback = 0
 
-    def _run_control_tick(self, elapsed: float) -> None:
-        """Send jog targets at 20 Hz and poll the same serial port at 10 Hz."""
+    def _run_control_tick(self) -> None:
+        """Space jog commands from the previous write and read every other command."""
         if self._closing.is_set():
             return
         if self._stop_pending:
@@ -329,9 +330,7 @@ class ArmController(Node):
             self._jog_velocities[i] * requested_velocities[i] <= 0
             for i in self._active_joints
         )
-        # Query at the start of a tick, leaving a gap after the last serial write.
-        feedback_due = self._ticks_since_feedback >= self.FEEDBACK_EVERY_TICKS
-        if self._feedback is None or reanchor or feedback_due:
+        if self._feedback is None or reanchor:
             self._refresh_feedback()
             if self._feedback is None:
                 return
@@ -348,6 +347,11 @@ class ArmController(Node):
             self._stop_jogging()
             return
 
+        # Integrate the time between commands, including the variable feedback wait.
+        # Cap it so an overrun never produces a large catch-up step.
+        elapsed = self.CONTROL_PERIOD_SEC
+        if self._last_command_at is not None:
+            elapsed = min(self.MAX_JOG_STEP_SEC, monotonic() - self._last_command_at)
         previous_targets = self._target_joint_angles or joint_angles
         target_joint_angles = list(previous_targets)
         jog_velocities = [0.0] * len(self.JOINT_LIMITS_DEG)
@@ -384,14 +388,18 @@ class ArmController(Node):
         except (OSError, ValueError) as error:
             self._motion_fault(f'Arm command failed: {error}', force_stop=True)
             return
+        self._last_command_at = monotonic()
         self._target_joint_angles = target_joint_angles
         self._active_joints = active_joints
         self._jog_velocities = jog_velocities
         self._ticks_since_feedback += 1
-        if self._serial_timings.get('get_angles', 0.0) >= self.CONTROL_PERIOD_SEC:
-            # A slow read used up the cached tick. Avoid back-to-back catch-up writes.
+        if (
+            self._ticks_since_feedback >= self.FEEDBACK_EVERY_TICKS
+            or self._serial_timings.get('get_angles', 0.0) >= self.CONTROL_PERIOD_SEC
+        ):
             self._feedback = None
-            self.timer.reset()
+        # A 40 ms read must not consume the gap before the next serial request.
+        self.timer.reset()
 
 
     def publish_joint_states(self, joint_angles_rad: Sequence[float]) -> None:

@@ -18,9 +18,10 @@ combines the latest input with measured joint angles and sends targets in
 degrees. It requests a stop when the controls return to neutral or joystick
 input expires. Center the controls to start or resume after a fault.
 
-During a steady jog the controller targets 20 commands per second and reads
-joint angles at the start of every other tick (10 Hz). This leaves time between
-the previous movement command and the next query. It also reads before the first
+The controller schedules the next tick 60 ms after each completed movement
+write. It reads joint angles every other tick during a steady jog. With 35 ms
+reads this gives about 13 commands and 6–7 reads per second. Target increments
+use elapsed time capped at 100 ms. The controller also reads before the first
 command, when reversing direction, or when releasing one joint while moving
 another. Reads share the serial port with writes, so command spacing can vary.
 A missed reply or feedback at least 150 ms old cancels the tick, requests a
