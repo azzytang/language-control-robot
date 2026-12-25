@@ -1,0 +1,122 @@
+"""Exercise jog timing with a fake arm and manual timer ticks."""
+
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import rclpy
+from sensor_msgs.msg import Joy
+
+from my_arm.arm_controller import ArmController
+from my_arm.arm_hardware import ArmHardware
+
+
+class TestJogTiming(TestCase):
+    def setUp(self):
+        rclpy.init()
+        self.addCleanup(rclpy.shutdown)
+        self.now = 0.0
+        clock = patch('my_arm.arm_controller.monotonic', side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.arm = Mock(spec=ArmHardware)
+        self.arm.get_joint_angles.return_value = (0.0,) * 6
+        self.node = ArmController(self.arm)
+        self.addCleanup(self.node.destroy_node)
+        self.tick(0, 0.0)
+        self.arm.get_joint_angles.assert_not_called()
+        self.arm.set_joint_angles.assert_not_called()
+
+    def tick(self, index, x=1.0, y=0.0):
+        self.now = index * self.node.CONTROL_PERIOD_SEC
+        self.node.joystick_callback(Joy(axes=[x, y] + [0.0] * 6, buttons=[0] * 12))
+        self.node.control_loop()
+
+    def test_steady_jog_keeps_writes_even_and_limits_lead(self):
+        def read():
+            self.now += 0.035
+            return (0.0,) * 6
+
+        writes = []
+        self.arm.get_joint_angles.side_effect = read
+        self.arm.set_joint_angles.side_effect = lambda angles, speed: writes.append(self.now)
+        for i in range(1, 21):
+            self.tick(i)
+        self.assertEqual(len(writes), 20)
+        self.assertEqual(self.arm.get_joint_angles.call_count, 10)
+        # The first command waits for the initial pose. Later writes stay on schedule.
+        for i, when in enumerate(writes[1:], start=2):
+            self.assertAlmostEqual(when, i * 0.05)
+        self.assertEqual(self.arm.set_joint_angles.call_args.args[0][0], 3.0)
+
+    def test_release_and_restart_gets_new_pose(self):
+        self.tick(1)
+        self.tick(2, 0.0)
+        self.arm.stop.assert_called_once()
+        self.arm.get_joint_angles.assert_called_once()
+        self.arm.get_joint_angles.return_value = (10.0,) * 6
+        self.tick(3)
+        self.assertAlmostEqual(self.arm.set_joint_angles.call_args.args[0][0], 10.06)
+
+    def test_reversal_and_partial_release_use_fresh_pose(self):
+        self.tick(1, 1.0, 1.0)
+        self.arm.get_joint_angles.return_value = (2.0,) * 6
+        self.tick(2, -1.0, 0.0)
+        angles = self.arm.set_joint_angles.call_args.args[0]
+        self.assertAlmostEqual(angles[0], 1.94)
+        self.assertEqual(angles[1], 2.0)
+
+    def test_stale_cache_stops_until_neutral(self):
+        self.tick(1)
+        self.tick(5)
+        self.tick(6)
+        self.arm.stop.assert_called_once()
+        self.arm.set_joint_angles.assert_called_once()
+        self.tick(7, 0.0)
+        self.tick(8)
+        self.assertEqual(self.arm.set_joint_angles.call_count, 2)
+
+    def test_release_during_periodic_read_stops_in_same_tick(self):
+        def read():
+            self.node.joystick_callback(Joy(axes=[0.0] * 8, buttons=[0] * 12))
+            return (0.0,) * 6
+
+        self.tick(1)
+        self.tick(2)
+        self.arm.get_joint_angles.side_effect = read
+        self.tick(3)
+        self.arm.stop.assert_called_once()
+        self.tick(4, 0.0)
+        self.assertEqual(self.arm.set_joint_angles.call_count, 3)
+        self.arm.stop.assert_called_once()
+
+    def test_failed_read_invalidates_cached_angles(self):
+        self.tick(1)
+        self.tick(2)
+        self.arm.get_joint_angles.side_effect = OSError('No response')
+        self.tick(3)
+        self.tick(4)
+        self.arm.stop.assert_called_once()
+        self.assertEqual(self.arm.set_joint_angles.call_count, 3)
+        self.assertIsNone(self.node._feedback)
+
+    def test_cached_tick_still_checks_joystick_timeout(self):
+        self.tick(1)
+        self.now += self.node.JOY_TIMEOUT_SEC
+        self.node.control_loop()
+        self.arm.stop.assert_called_once()
+        self.arm.set_joint_angles.assert_called_once()
+        self.arm.get_joint_angles.assert_called_once()
+
+    def test_slow_feedback_stops_even_with_fresh_input(self):
+        def delayed_read():
+            self.now += 0.52
+            self.node.joystick_callback(Joy(axes=[1.0] + [0.0] * 7, buttons=[0] * 12))
+            return (0.0,) * 6
+
+        self.tick(1)
+        self.tick(2)
+        self.arm.get_joint_angles.side_effect = delayed_read
+        self.tick(3)
+        self.arm.stop.assert_called_once()
+        self.tick(14)
+        self.assertEqual(self.arm.set_joint_angles.call_count, 3)

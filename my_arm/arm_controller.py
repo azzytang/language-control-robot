@@ -19,7 +19,9 @@ from sensor_msgs.msg import Joy
 
 
 class ArmController(Node):
-    CONTROL_PERIOD_SEC = 0.1
+    CONTROL_PERIOD_SEC = 0.05
+    FEEDBACK_EVERY_TICKS = 2
+    MAX_FEEDBACK_AGE_SEC = 0.15
     JOY_TIMEOUT_SEC = 0.5
     MAX_TARGET_LEAD_DEG = 3.0
     MAX_JOG_SPEED_DEG_PER_SEC = 8.0
@@ -45,6 +47,9 @@ class ArmController(Node):
         self._closing = Event()
         self._waiting_for_neutral = True
         self._stop_pending = False
+        self._feedback: tuple[float, ...] | None = None
+        self._feedback_at = 0.0
+        self._ticks_since_feedback = 0
         self._target_joint_angles: list[float] | None = None
         self._active_joints: set[int] = set()
         self._jog_velocities = [0.0] * len(self.JOINT_LIMITS_DEG)
@@ -158,6 +163,7 @@ class ArmController(Node):
     def _stop_jogging(self, *, force: bool = False) -> None:
         """Discard the targets and retry a stop if serial I/O fails."""
         self._stop_pending = self._stop_pending or bool(self._active_joints) or force
+        self._feedback = None
         self._target_joint_angles = None
         self._active_joints.clear()
         self._jog_velocities = [0.0] * len(self.JOINT_LIMITS_DEG)
@@ -275,8 +281,27 @@ class ArmController(Node):
             elif timings:
                 self.get_logger().debug(f'Arm serial timings: {timings}')
 
+    def _refresh_feedback(self) -> None:
+        """Cache a valid pose, counting serial wait time toward its age."""
+        started_at = monotonic()
+        try:
+            with self._time_serial_call('get_angles'):
+                angles = self._hardware.get_joint_angles()
+        except OSError as error:
+            self._motion_fault(f'Arm feedback failed: {error}')
+            return
+        if monotonic() - started_at >= self.MAX_FEEDBACK_AGE_SEC:
+            self._motion_fault('Arm feedback took too long. Center the controls to resume.')
+            return
+        if not self.validate_joint_limits(angles):
+            self._motion_fault(f'Measured angles outside the configured limits: {angles!r}')
+            return
+        self._feedback = angles
+        self._feedback_at = started_at
+        self._ticks_since_feedback = 0
+
     def _run_control_tick(self, elapsed: float) -> None:
-        """Advance the jog using fresh joystick input and joint feedback."""
+        """Send jog targets at 20 Hz and poll the same serial port at 10 Hz."""
         if self._closing.is_set():
             return
         if self._stop_pending:
@@ -286,7 +311,8 @@ class ArmController(Node):
         msg = self._fresh_joy()
         if msg is None:
             return
-        if not any(self._requested_velocities(msg)):
+        requested_velocities = self._requested_velocities(msg)
+        if not any(requested_velocities):
             self._waiting_for_neutral = False
             self._update_speed(msg)
             self._stop_jogging()
@@ -294,21 +320,28 @@ class ArmController(Node):
         if self._waiting_for_neutral:
             return
 
-        try:
-            with self._time_serial_call('get_angles'):
-                joint_angles = self._hardware.get_joint_angles()
-        except OSError as error:
-            self._motion_fault(f'Arm feedback failed: {error}')
-            return
-        if not self.validate_joint_limits(joint_angles):
-            self._motion_fault(f'Measured angles outside the configured limits: {joint_angles!r}')
+        if self._feedback is not None and monotonic() - self._feedback_at >= self.MAX_FEEDBACK_AGE_SEC:
+            self._motion_fault('Arm feedback expired. Center the controls to resume.')
             return
 
-        # A release or direction change can arrive while the serial read is in progress.
-        msg = self._fresh_joy()
-        if msg is None:
-            return
-        requested_velocities = self._requested_velocities(msg)
+        # Releasing one joint or reversing it anchors its target to the actual pose.
+        reanchor = any(
+            self._jog_velocities[i] * requested_velocities[i] <= 0
+            for i in self._active_joints
+        )
+        if self._feedback is None or reanchor:
+            self._refresh_feedback()
+            if self._feedback is None:
+                return
+            # The stick may have moved while the serial read was in progress.
+            msg = self._fresh_joy()
+            if msg is None:
+                return
+            requested_velocities = self._requested_velocities(msg)
+        else:
+            self._ticks_since_feedback += 1
+
+        joint_angles = self._feedback
         self._update_speed(msg)
         active_joints = {index for index, velocity in enumerate(requested_velocities) if velocity}
         if not active_joints:
@@ -354,6 +387,15 @@ class ArmController(Node):
         self._target_joint_angles = target_joint_angles
         self._active_joints = active_joints
         self._jog_velocities = jog_velocities
+
+        # Put routine reads between writes to avoid alternating long and short steps.
+        if self._ticks_since_feedback >= self.FEEDBACK_EVERY_TICKS and not self._closing.is_set():
+            self._refresh_feedback()
+            if self._feedback is None:
+                return
+            msg = self._fresh_joy()
+            if msg is not None and not any(self._requested_velocities(msg)):
+                self._stop_jogging()
 
 
     def publish_joint_states(self, joint_angles_rad: Sequence[float]) -> None:

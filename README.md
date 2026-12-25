@@ -18,6 +18,13 @@ combines the latest input with measured joint angles and sends targets in
 degrees. It requests a stop when the controls return to neutral or joystick
 input expires. Center the controls to start or resume after a fault.
 
+During a steady jog the controller targets 20 commands per second and reads
+joint angles after every second command (10 Hz). It also reads before the first
+command, when reversing direction, or when releasing one joint while moving
+another. All serial calls share one timer callback. A slow read can still delay
+the next command or stop. Once the callback regains control, it rejects feedback
+150 ms or older, requests a stop for an active jog, and waits for neutral.
+
 Once planning is wired in, vision and task planning can supply a target pose,
 kinematics can solve for joint targets, and the trajectory planner can supply
 timed commands to the controller. `ArmHardware` owns the serial device.
@@ -50,5 +57,7 @@ source install/setup.bash
 ros2 run my_arm arm_controller
 ```
 
-To see raw joystick input and target angles in the controller log, add
+To see joystick input, target angles, and per-call serial timings, add
 `--ros-args --log-level arm_controller:=debug` to its run command.
+During a steady jog, consecutive timing lines should alternate between
+`send_angles` alone and `send_angles` followed by `get_angles`.
