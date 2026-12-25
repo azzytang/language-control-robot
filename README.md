@@ -1,36 +1,39 @@
 # language-control-robot
 
 `my_arm` is the ROS 2 Humble `ament_python` package for the Yahboom JetCobot.
-The initial controller launches idle. Its serial I/O, ROS callbacks, control
-loop, kinematics, and trajectory methods are TODOs that raise
-`NotImplementedError`.
+The arm controller supports joint-by-joint gamepad control. Joint-state
+publishing, kinematics, and trajectory planning are still TODOs.
 
 ## Controller components
 
 | Class | Responsibility |
 | --- | --- |
 | `ArmHardware` | Own the serial connection and wrap the legacy `pymycobot.mycobot.MyCobot` API. The default port is `/dev/ttyUSB0` at `1000000` baud. Joint commands take angles in degrees in joint ID order. The gripper has its own command. |
-| `ArmController` | Receive ROS 2 joint targets and joystick input, validate commands, and use one periodic loop to command the hardware and publish measured joint states. |
+| `ArmController` | Receive joystick input and use one periodic loop to validate and command joint motion. |
 | `Kinematics` | Relate six joint angles in radians to a base-frame end-effector pose in meters and radians. Provide the Jacobian for velocity calculations. |
 | `TrajectoryPlanner` | Plan and validate joint-space waypoints and sample them by elapsed time. Each waypoint contains a time in seconds and six positions in radians. |
 
-The intended data path is a `JointState` position target on `joint_commands`
-or a `Joy` message on `joy` from a ROS joystick driver reading `/dev/input/js0`.
-The controller callbacks will buffer the latest input. The control loop will
-use it with hardware feedback, convert between radians and device degrees at
-the hardware boundary, and publish the measured positions on `joint_states`.
-`emergency_stop()` is the future software entry point for inhibiting commands
-and calling `ArmHardware.stop()`.
+The joystick driver publishes `Joy` messages on `/joy`. The controller
+combines the latest input with measured joint angles and sends targets in
+degrees. It requests a stop when the controls return to neutral or joystick
+input expires. Center the controls to start or resume after a fault.
 
 Once planning is wired in, vision and task planning can supply a target pose,
 kinematics can solve for joint targets, and the trajectory planner can supply
-timed commands to the controller. `ArmHardware` will own the serial device.
-An eventual call to `connect()` requires exclusive access, so Yahboom's default
-service must release the port first.
+timed commands to the controller. `ArmHardware` owns the serial device.
+Yahboom's default service must release the port before starting this controller.
 
-## Run the idle node
+## Run gamepad control
 
-Run from Bash on the Jetson with the package at `~/jetcobot_ws/src/my_arm`.
+Run the joystick driver in one terminal on the Jetson. Autorepeat keeps a held
+input fresh for the controller's 0.5-second timeout.
+
+```bash
+source /opt/ros/humble/setup.bash
+ros2 run joy joy_node --ros-args -p autorepeat_rate:=20.0
+```
+
+In another Bash terminal, build and run the package from `~/jetcobot_ws`.
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -40,4 +43,5 @@ source install/setup.bash
 ros2 run my_arm arm_controller
 ```
 
-The node spins idle until shutdown, with no serial connection or arm commands.
+To see raw joystick input and target angles in the controller log, add
+`--ros-args --log-level arm_controller:=debug` to its run command.

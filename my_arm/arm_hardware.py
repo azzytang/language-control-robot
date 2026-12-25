@@ -1,6 +1,9 @@
 """Define the serial hardware interface independently of ROS 2."""
 
+from math import isfinite
 from typing import Sequence
+
+from pymycobot.error import MyCobotDataException
 from pymycobot.mycobot import MyCobot
 
 
@@ -21,8 +24,16 @@ class ArmHardware:
         self.mc = None
 
     def get_joint_angles(self) -> tuple[float, ...]:
+        """Read six finite joint angles in degrees."""
+        if self.mc is None:
+            raise ConnectionError('Arm hardware is disconnected')
+
         angles = self.mc.get_angles()
-        return angles
+        if not isinstance(angles, (list, tuple)) or len(angles) != 6:
+            raise OSError(f'Expected six measured joint angles, got {angles!r}')
+        if any(not isinstance(angle, (int, float)) or not isfinite(angle) for angle in angles):
+            raise OSError(f'Invalid joint angle feedback {angles!r}')
+        return tuple(float(angle) for angle in angles)
 
     def get_end_effector_pose(self) -> tuple[float, float, float, float, float, float]:
         """Read the base-frame pose as x, y, z in mm and rx, ry, rz in degrees."""
@@ -35,7 +46,14 @@ class ArmHardware:
 
 
     def set_joint_angles(self, angles_deg: Sequence[float], speed: int) -> None:
-        self.mc.send_angles(angles_deg, speed)
+        """Send a six-joint target in degrees and report SDK validation errors."""
+        if self.mc is None:
+            raise ConnectionError('Arm hardware is disconnected')
+
+        try:
+            self.mc.send_angles(list(angles_deg), speed)
+        except MyCobotDataException as error:
+            raise ValueError(f'MyCobot rejected the joint command: {error}') from error
 
     def set_gripper(self, value: int, speed: int) -> None:
         """Request a gripper position and speed in the device's native units."""
