@@ -1,9 +1,10 @@
+from contextlib import contextmanager
 from math import copysign
 from math import isfinite
 from threading import Event
 from threading import Lock
 from time import monotonic
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from my_arm.arm_hardware import ArmHardware
 import rclpy
@@ -48,6 +49,7 @@ class ArmController(Node):
         self._active_joints: set[int] = set()
         self._jog_velocities = [0.0] * len(self.JOINT_LIMITS_DEG)
         self._last_tick_at: float | None = None
+        self._serial_timings: dict[str, float] = {}
         self._next_speed_change_at = 0.0
         self.speed = 20  # Device speed setting from 1 to 100.
         self.JOYSTICK_TRESH = 0.2
@@ -163,7 +165,8 @@ class ArmController(Node):
             return
 
         try:
-            self._hardware.stop()
+            with self._time_serial_call('stop'):
+                self._hardware.stop()
         except OSError as error:
             self._waiting_for_neutral = True
             self.get_logger().error(f'Arm stop request failed: {error}', throttle_duration_sec=2.0)
@@ -239,9 +242,19 @@ class ArmController(Node):
             self.speed = speed
             self.get_logger().info(f'Arm speed {speed}')
 
+    @contextmanager
+    def _time_serial_call(self, name: str) -> Iterator[None]:
+        """Measure one hardware call, including retries, even when it fails."""
+        start = monotonic()
+        try:
+            yield
+        finally:
+            self._serial_timings[name] = monotonic() - start
+
     def control_loop(self) -> None:
         """Run a control tick and report when serial work overruns the timer."""
         started_at = monotonic()
+        self._serial_timings.clear()
         elapsed = self.CONTROL_PERIOD_SEC
         if self._last_tick_at is not None:
             # A slow serial operation must not produce a larger position step.
@@ -251,10 +264,16 @@ class ArmController(Node):
             self._run_control_tick(elapsed)
         finally:
             elapsed = monotonic() - started_at
+            timings = ', '.join(
+                f'{name}={duration:.3f} s' for name, duration in self._serial_timings.items()
+            )
             if elapsed > self.CONTROL_PERIOD_SEC:
                 self.get_logger().warning(
-                    f'Arm control tick took {elapsed:.3f} s', throttle_duration_sec=2.0
+                    f'Arm control tick took {elapsed:.3f} s ({timings or "no serial calls"})',
+                    throttle_duration_sec=2.0,
                 )
+            elif timings:
+                self.get_logger().debug(f'Arm serial timings: {timings}')
 
     def _run_control_tick(self, elapsed: float) -> None:
         """Advance the jog using fresh joystick input and joint feedback."""
@@ -276,7 +295,8 @@ class ArmController(Node):
             return
 
         try:
-            joint_angles = self._hardware.get_joint_angles()
+            with self._time_serial_call('get_angles'):
+                joint_angles = self._hardware.get_joint_angles()
         except OSError as error:
             self._motion_fault(f'Arm feedback failed: {error}')
             return
@@ -326,7 +346,8 @@ class ArmController(Node):
             f'Measured {joint_angles} -> target {target_joint_angles} at speed {self.speed}'
         )
         try:
-            self._hardware.set_joint_angles(target_joint_angles, self.speed)
+            with self._time_serial_call('send_angles'):
+                self._hardware.set_joint_angles(target_joint_angles, self.speed)
         except (OSError, ValueError) as error:
             self._motion_fault(f'Arm command failed: {error}', force_stop=True)
             return
