@@ -23,6 +23,13 @@ kinematics can solve for joint targets, and the trajectory planner can supply
 timed commands to the controller. `ArmHardware` owns the serial device.
 Yahboom's default service must release the port before starting this controller.
 
+The hardware wrapper targets `pymycobot==4.0.4` and JetCobot firmware that
+doesn't acknowledge `send_angles()` or `stop()`. It sends each request once
+and keeps the SDK's normal feedback reads. A successful write doesn't confirm
+that the arm moved or stopped. The wrapper uses the SDK's private `_res` hook,
+so recheck it before changing SDK versions. To test without opening a serial port,
+run `python3 -m unittest discover -s test -p test_arm_hardware.py`.
+
 ## Run gamepad control
 
 Run the joystick driver in one terminal on the Jetson. Autorepeat keeps a held

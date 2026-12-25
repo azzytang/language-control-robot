@@ -1,10 +1,27 @@
 """Define the serial hardware interface independently of ROS 2."""
 
 from math import isfinite
-from typing import Sequence
+from typing import Any, Sequence
 
+from pymycobot.common import ProtocolCode
 from pymycobot.error import MyCobotDataException
-from pymycobot.mycobot import MyCobot
+from pymycobot.mycobot import MyCobot as LegacyMyCobot
+
+
+class MyCobot(LegacyMyCobot):
+    """Keep the exact class name used by pymycobot 4.0.4 for joint validation."""
+
+    def _res(self, real_command: list[int], has_reply: bool, genre: int) -> Any:
+        """Skip reply retries only for the JetCobot's unacknowledged jog and stop."""
+        if genre not in (ProtocolCode.SEND_ANGLES, ProtocolCode.STOP):
+            return super()._res(real_command, has_reply, genre)
+
+        # The SDK has validated and encoded the packet and holds the serial lock.
+        # Write directly so serial errors reach the controller's stop/retry logic.
+        packet = bytes(real_command)
+        if self._serial_port.write(packet) != len(packet):
+            raise OSError('Incomplete JetCobot serial write')
+        return None
 
 
 class ArmHardware:
