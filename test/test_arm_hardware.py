@@ -34,6 +34,26 @@ class TestArmHardware(TestCase):
         self.port.read.side_effect = [bytes([byte]) for byte in reply]
         self.assertEqual(self.arm.get_joint_angles(), (1, -2, 3, -4, 5, -6))
 
+    def test_missing_feedback_fails_after_one_short_attempt(self) -> None:
+        self.port.read.side_effect = None
+        self.port.read.return_value = b''
+        self.assertLessEqual(self.port.timeout, 0.01)
+        with patch('pymycobot.common.time.time', side_effect=[0.0, 0.0, 0.13]):
+            with self.assertRaises(TimeoutError):
+                self.arm.get_joint_angles()
+        self.port.write.assert_called_once()
+        self.port.reset_input_buffer.assert_called_once()
+        self.arm.stop()
+        self.assertEqual(self.port.write.call_args, call(bytes.fromhex('FE FE 02 29 FA')))
+
+    def test_valid_reply_at_95_ms_is_accepted(self) -> None:
+        reply = bytes.fromhex('FE FE 0E 20 00 64 FF 38 01 2C FE 70 01 F4 FD A8 FA')
+        self.port.read.side_effect = [b''] + [bytes([byte]) for byte in reply]
+        times = [0.0, 0.0] + [0.095] * len(reply)
+        with patch('pymycobot.common.time.time', side_effect=times):
+            self.assertEqual(self.arm.get_joint_angles(), (1, -2, 3, -4, 5, -6))
+        self.port.write.assert_called_once()
+
     def test_invalid_targets_never_reach_serial_port(self) -> None:
         for angles, speed in [([0] * 5, 20), ([200] * 6, 20), ([0] * 6, 101)]:
             with self.assertRaises(ValueError):

@@ -31,21 +31,21 @@ class TestJogTiming(TestCase):
         self.node.joystick_callback(Joy(axes=[x, y] + [0.0] * 6, buttons=[0] * 12))
         self.node.control_loop()
 
-    def test_steady_jog_keeps_writes_even_and_limits_lead(self):
+    def test_steady_jog_spaces_queries_after_writes_and_limits_lead(self):
+        writes = []
+
         def read():
+            if writes:
+                self.assertAlmostEqual(self.now - writes[-1], 0.05)
             self.now += 0.035
             return (0.0,) * 6
 
-        writes = []
         self.arm.get_joint_angles.side_effect = read
         self.arm.set_joint_angles.side_effect = lambda angles, speed: writes.append(self.now)
         for i in range(1, 21):
             self.tick(i)
         self.assertEqual(len(writes), 20)
         self.assertEqual(self.arm.get_joint_angles.call_count, 10)
-        # The first command waits for the initial pose. Later writes stay on schedule.
-        for i, when in enumerate(writes[1:], start=2):
-            self.assertAlmostEqual(when, i * 0.05)
         self.assertEqual(self.arm.set_joint_angles.call_args.args[0][0], 3.0)
 
     def test_release_and_restart_gets_new_pose(self):
@@ -56,6 +56,19 @@ class TestJogTiming(TestCase):
         self.arm.get_joint_angles.return_value = (10.0,) * 6
         self.tick(3)
         self.assertAlmostEqual(self.arm.set_joint_angles.call_args.args[0][0], 10.06)
+
+    def test_95_ms_read_skips_catch_up_and_forces_fresh_feedback(self):
+        def read():
+            self.now += 0.095
+            return (0.0,) * 6
+
+        self.arm.get_joint_angles.side_effect = read
+        with patch.object(self.node.timer, 'reset') as reset:
+            self.tick(1)
+            reset.assert_called_once()
+        self.arm.set_joint_angles.assert_called_once()
+        self.arm.stop.assert_not_called()
+        self.assertIsNone(self.node._feedback)
 
     def test_reversal_and_partial_release_use_fresh_pose(self):
         self.tick(1, 1.0, 1.0)
@@ -86,7 +99,7 @@ class TestJogTiming(TestCase):
         self.tick(3)
         self.arm.stop.assert_called_once()
         self.tick(4, 0.0)
-        self.assertEqual(self.arm.set_joint_angles.call_count, 3)
+        self.assertEqual(self.arm.set_joint_angles.call_count, 2)
         self.arm.stop.assert_called_once()
 
     def test_failed_read_invalidates_cached_angles(self):
@@ -96,7 +109,7 @@ class TestJogTiming(TestCase):
         self.tick(3)
         self.tick(4)
         self.arm.stop.assert_called_once()
-        self.assertEqual(self.arm.set_joint_angles.call_count, 3)
+        self.assertEqual(self.arm.set_joint_angles.call_count, 2)
         self.assertIsNone(self.node._feedback)
 
     def test_cached_tick_still_checks_joystick_timeout(self):
@@ -119,4 +132,4 @@ class TestJogTiming(TestCase):
         self.tick(3)
         self.arm.stop.assert_called_once()
         self.tick(14)
-        self.assertEqual(self.arm.set_joint_angles.call_count, 3)
+        self.assertEqual(self.arm.set_joint_angles.call_count, 2)

@@ -11,8 +11,22 @@ from pymycobot.mycobot import MyCobot as LegacyMyCobot
 class MyCobot(LegacyMyCobot):
     """Keep the exact class name used by pymycobot 4.0.4 for joint validation."""
 
+    ANGLE_REPLY_TIMEOUT_SEC = 0.12
+
+    def _read(self, genre: int) -> bytes:
+        """Fail a missing angle reply before the SDK can retry for 1.5 seconds."""
+        if genre != ProtocolCode.GET_ANGLES:
+            return super()._read(genre)
+        reply = super()._read(genre, timeout=self.ANGLE_REPLY_TIMEOUT_SEC)
+        if not reply:
+            raise TimeoutError(f'No joint angle reply within {self.ANGLE_REPLY_TIMEOUT_SEC} s')
+        return reply
+
     def _res(self, real_command: list[int], has_reply: bool, genre: int) -> Any:
         """Skip reply retries only for the JetCobot's unacknowledged jog and stop."""
+        if genre == ProtocolCode.GET_ANGLES:
+            # Discard any late reply from a previous request before querying again.
+            self._serial_port.reset_input_buffer()
         if genre not in (ProtocolCode.SEND_ANGLES, ProtocolCode.STOP):
             return super()._res(real_command, has_reply, genre)
 
@@ -32,7 +46,8 @@ class ArmHardware:
         # might want to save joint angle min and maxes
 
     def connect(self) -> None:
-        self.mc = MyCobot(self._port, self._baud_rate)
+        # Bound each byte read so the SDK can check the full reply deadline.
+        self.mc = MyCobot(self._port, self._baud_rate, timeout=0.01)
 
     def disconnect(self) -> None:
         if self.mc is None: return

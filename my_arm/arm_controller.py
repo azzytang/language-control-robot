@@ -329,7 +329,9 @@ class ArmController(Node):
             self._jog_velocities[i] * requested_velocities[i] <= 0
             for i in self._active_joints
         )
-        if self._feedback is None or reanchor:
+        # Query at the start of a tick, leaving a gap after the last serial write.
+        feedback_due = self._ticks_since_feedback >= self.FEEDBACK_EVERY_TICKS
+        if self._feedback is None or reanchor or feedback_due:
             self._refresh_feedback()
             if self._feedback is None:
                 return
@@ -338,8 +340,6 @@ class ArmController(Node):
             if msg is None:
                 return
             requested_velocities = self._requested_velocities(msg)
-        else:
-            self._ticks_since_feedback += 1
 
         joint_angles = self._feedback
         self._update_speed(msg)
@@ -387,15 +387,11 @@ class ArmController(Node):
         self._target_joint_angles = target_joint_angles
         self._active_joints = active_joints
         self._jog_velocities = jog_velocities
-
-        # Put routine reads between writes to avoid alternating long and short steps.
-        if self._ticks_since_feedback >= self.FEEDBACK_EVERY_TICKS and not self._closing.is_set():
-            self._refresh_feedback()
-            if self._feedback is None:
-                return
-            msg = self._fresh_joy()
-            if msg is not None and not any(self._requested_velocities(msg)):
-                self._stop_jogging()
+        self._ticks_since_feedback += 1
+        if self._serial_timings.get('get_angles', 0.0) >= self.CONTROL_PERIOD_SEC:
+            # A slow read used up the cached tick. Avoid back-to-back catch-up writes.
+            self._feedback = None
+            self.timer.reset()
 
 
     def publish_joint_states(self, joint_angles_rad: Sequence[float]) -> None:
