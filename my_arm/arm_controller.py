@@ -22,10 +22,12 @@ class ArmController(Node):
         self.timer = self.create_timer(timer_period, self.control_loop)
         self.controller_axes = None
         self.controller_buttons = None
+        self._target_joint_angles: list[float] | None = None
         self.speed = 20 # speed of arm from 0 to 100 (mm/s)
 
         self.JOYSTICK_TRESH = 0.2 # basically joystick sensitivity, higher -> less sensitive, lower -> more
         self.ANGLE_INCREMENT = 1.0  # Degrees per tick at full stick deflection or on the D-pad.
+        self.MAX_TARGET_LEAD_DEG = 2.0
         print("initalization success")
 
 
@@ -93,6 +95,16 @@ class ArmController(Node):
         deflection = (min(magnitude, 1.0) - self.JOYSTICK_TRESH) / active_range
         return copysign(deflection * self.ANGLE_INCREMENT, axis_value)
 
+    def _advance_joint_target(self, target: float, measured: float, step: float) -> float:
+        """Limit new motion in the requested direction when the joint lags behind."""
+        if step > 0.0:
+            remaining = measured + self.MAX_TARGET_LEAD_DEG - target
+            return target + min(step, max(0.0, remaining))
+        if step < 0.0:
+            remaining = target - (measured - self.MAX_TARGET_LEAD_DEG)
+            return target - min(-step, max(0.0, remaining))
+        return target
+
     def control_loop(self) -> None:
         print("control loop running")
         if self.controller_axes and self.controller_buttons:
@@ -103,8 +115,6 @@ class ArmController(Node):
                 )
                 return
 
-            joint_angles = self._hardware.get_joint_angles()
-
             left_x, left_y, right_x, right_y = self.controller_axes[:4]
             trigger_r, trigger_l = self.controller_axes[4:6]
             dpad_x, dpad_y = self.controller_axes[6:8]
@@ -114,24 +124,26 @@ class ArmController(Node):
             select, start = self.controller_buttons[10:12]
 
 
-            target_joint_angles = list(joint_angles)
-
-            target_joint_angles[0] += self._stick_increment(left_x)
-            target_joint_angles[1] += self._stick_increment(left_y)
-            target_joint_angles[2] += self._stick_increment(right_y)
-            target_joint_angles[3] += self._stick_increment(right_x)
+            joint_steps = [
+                self._stick_increment(left_x),
+                self._stick_increment(left_y),
+                self._stick_increment(right_y),
+                self._stick_increment(right_x),
+                0.0,
+                0.0,
+            ]
 
             # joint 5
             if dpad_y > 0:
-                target_joint_angles[4] += self.ANGLE_INCREMENT
+                joint_steps[4] = self.ANGLE_INCREMENT
             elif dpad_y < 0:
-                target_joint_angles[4] -= self.ANGLE_INCREMENT
+                joint_steps[4] = -self.ANGLE_INCREMENT
 
             # joint 6
             if dpad_x > 0:
-                target_joint_angles[5] -= self.ANGLE_INCREMENT
+                joint_steps[5] = -self.ANGLE_INCREMENT
             elif dpad_x < 0:
-                target_joint_angles[5] += self.ANGLE_INCREMENT
+                joint_steps[5] = self.ANGLE_INCREMENT
 
             # update speed
             if trigger_l < 0:
@@ -147,8 +159,30 @@ class ArmController(Node):
                 else:
                     print("UNABLE TO DEC SPEED, SPEED IS 0")
 
+            if self._target_joint_angles is None and not any(joint_steps):
+                return
+
+            joint_angles = self._hardware.get_joint_angles()
+            if (
+                not isinstance(joint_angles, (list, tuple))
+                or len(joint_angles) != 6
+                or any(not isinstance(angle, (int, float)) or not isfinite(angle)
+                       for angle in joint_angles)
+            ):
+                print(f"Skipping command after invalid joint feedback {joint_angles!r}")
+                return
+
+            previous_targets = self._target_joint_angles
+            if previous_targets is None:
+                previous_targets = list(joint_angles)
+
+            target_joint_angles = [
+                self._advance_joint_target(target, measured, step)
+                for target, measured, step in zip(previous_targets, joint_angles, joint_steps)
+            ]
             print(f"Measured {joint_angles} -> target {target_joint_angles} at speed {self.speed}")
             self._hardware.set_joint_angles(target_joint_angles, self.speed)
+            self._target_joint_angles = target_joint_angles
 
 
     def publish_joint_states(self, joint_angles_rad: Sequence[float]) -> None:
