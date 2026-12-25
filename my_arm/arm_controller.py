@@ -18,9 +18,12 @@ from sensor_msgs.msg import Joy
 
 
 class ArmController(Node):
-    CONTROL_PERIOD_SEC = 0.25
+    CONTROL_PERIOD_SEC = 0.1
     JOY_TIMEOUT_SEC = 0.5
-    MAX_TARGET_LEAD_DEG = 2.0
+    MAX_TARGET_LEAD_DEG = 3.0
+    MAX_JOG_SPEED_DEG_PER_SEC = 8.0
+    MAX_JOG_ACCEL_DEG_PER_SEC_SQ = 24.0
+    SPEED_REPEAT_SEC = 0.25
     JOINT_LIMITS_DEG = (
         (-168.0, 168.0),
         (-135.0, 135.0),
@@ -43,9 +46,11 @@ class ArmController(Node):
         self._stop_pending = False
         self._target_joint_angles: list[float] | None = None
         self._active_joints: set[int] = set()
+        self._jog_velocities = [0.0] * len(self.JOINT_LIMITS_DEG)
+        self._last_tick_at: float | None = None
+        self._next_speed_change_at = 0.0
         self.speed = 20  # Device speed setting from 1 to 100.
         self.JOYSTICK_TRESH = 0.2
-        self.ANGLE_INCREMENT = 2.0  # Degrees per tick at full deflection or on the D-pad.
 
         self.publisher_ = self.create_publisher(JointState, 'joint_states', 10)
         self._joy_callbacks = MutuallyExclusiveCallbackGroup()
@@ -123,14 +128,20 @@ class ArmController(Node):
             self._latest_joy = (msg, received_at)
         self.get_logger().debug(f'Joy axes={list(msg.axes)} buttons={list(msg.buttons)}')
 
-    def _stick_increment(self, axis_value: float) -> float:
+    def _stick_velocity(self, axis_value: float) -> float:
+        """Convert stick deflection past the deadzone to degrees per second."""
         magnitude = abs(axis_value)
         if not isfinite(magnitude) or magnitude <= self.JOYSTICK_TRESH:
             return 0.0
 
         active_range = 1.0 - self.JOYSTICK_TRESH
         deflection = (min(magnitude, 1.0) - self.JOYSTICK_TRESH) / active_range
-        return copysign(deflection * self.ANGLE_INCREMENT, axis_value)
+        return copysign(deflection * self.MAX_JOG_SPEED_DEG_PER_SEC, axis_value)
+
+    def _ramp_velocity(self, current: float, requested: float, elapsed: float) -> float:
+        """Limit the change in commanded speed over one control tick."""
+        max_change = self.MAX_JOG_ACCEL_DEG_PER_SEC_SQ * elapsed
+        return current + min(max_change, max(-max_change, requested - current))
 
     def _advance_joint_target(self, target: float, measured: float, step: float) -> float:
         """Limit new motion in the requested direction when the joint lags behind."""
@@ -147,6 +158,7 @@ class ArmController(Node):
         self._stop_pending = self._stop_pending or bool(self._active_joints) or force
         self._target_joint_angles = None
         self._active_joints.clear()
+        self._jog_velocities = [0.0] * len(self.JOINT_LIMITS_DEG)
         if not self._stop_pending:
             return
 
@@ -190,32 +202,39 @@ class ArmController(Node):
             return None
         return msg
 
-    def _joint_steps(self, msg: Joy) -> list[float]:
-        """Map the sticks and D-pad to signed steps in joint order."""
+    def _requested_velocities(self, msg: Joy) -> list[float]:
+        """Map the sticks and D-pad to signed joint speeds in degrees per second."""
         left_x, left_y, right_x, right_y = msg.axes[:4]
         dpad_x, dpad_y = msg.axes[6:8]
-        steps = [
-            self._stick_increment(left_x),
-            self._stick_increment(left_y),
-            self._stick_increment(right_y),
-            self._stick_increment(right_x),
+        velocities = [
+            self._stick_velocity(left_x),
+            self._stick_velocity(left_y),
+            self._stick_velocity(right_y),
+            self._stick_velocity(right_x),
             0.0,
             0.0,
         ]
         if dpad_y:
-            steps[4] = copysign(self.ANGLE_INCREMENT, dpad_y)
+            velocities[4] = copysign(self.MAX_JOG_SPEED_DEG_PER_SEC, dpad_y)
         if dpad_x:
-            steps[5] = copysign(self.ANGLE_INCREMENT, -dpad_x)
-        return steps
+            velocities[5] = copysign(self.MAX_JOG_SPEED_DEG_PER_SEC, -dpad_x)
+        return velocities
 
     def _update_speed(self, msg: Joy) -> None:
         """Adjust the device speed within the SDK's supported range."""
-        speed = self.speed
-        if msg.axes[5] < 0:
-            speed += 1
-        if msg.buttons[6]:
-            speed -= 1
-        speed = min(100, max(1, speed))
+        increase = msg.axes[5] < 0
+        decrease = bool(msg.buttons[6])
+        if increase == decrease:
+            self._next_speed_change_at = 0.0
+            return
+
+        now = monotonic()
+        if now < self._next_speed_change_at:
+            return
+        self._next_speed_change_at = now + self.SPEED_REPEAT_SEC
+
+        step = 1 if increase else -1
+        speed = min(100, max(1, self.speed + step))
         if speed != self.speed:
             self.speed = speed
             self.get_logger().info(f'Arm speed {speed}')
@@ -223,8 +242,13 @@ class ArmController(Node):
     def control_loop(self) -> None:
         """Run a control tick and report when serial work overruns the timer."""
         started_at = monotonic()
+        elapsed = self.CONTROL_PERIOD_SEC
+        if self._last_tick_at is not None:
+            # A slow serial operation must not produce a larger position step.
+            elapsed = min(elapsed, started_at - self._last_tick_at)
+        self._last_tick_at = started_at
         try:
-            self._run_control_tick()
+            self._run_control_tick(elapsed)
         finally:
             elapsed = monotonic() - started_at
             if elapsed > self.CONTROL_PERIOD_SEC:
@@ -232,7 +256,7 @@ class ArmController(Node):
                     f'Arm control tick took {elapsed:.3f} s', throttle_duration_sec=2.0
                 )
 
-    def _run_control_tick(self) -> None:
+    def _run_control_tick(self, elapsed: float) -> None:
         """Advance the jog using fresh joystick input and joint feedback."""
         if self._closing.is_set():
             return
@@ -243,7 +267,7 @@ class ArmController(Node):
         msg = self._fresh_joy()
         if msg is None:
             return
-        if not any(self._joint_steps(msg)):
+        if not any(self._requested_velocities(msg)):
             self._waiting_for_neutral = False
             self._update_speed(msg)
             self._stop_jogging()
@@ -264,20 +288,35 @@ class ArmController(Node):
         msg = self._fresh_joy()
         if msg is None:
             return
-        joint_steps = self._joint_steps(msg)
+        requested_velocities = self._requested_velocities(msg)
         self._update_speed(msg)
-        active_joints = {index for index, step in enumerate(joint_steps) if step}
+        active_joints = {index for index, velocity in enumerate(requested_velocities) if velocity}
         if not active_joints:
             self._stop_jogging()
             return
 
         previous_targets = self._target_joint_angles or joint_angles
-        target_joint_angles = [
-            self._advance_joint_target(target, measured, step)
-            for target, measured, step in zip(previous_targets, joint_angles, joint_steps)
-        ]
-        for index in self._active_joints - active_joints:
-            target_joint_angles[index] = joint_angles[index]
+        target_joint_angles = list(previous_targets)
+        jog_velocities = [0.0] * len(self.JOINT_LIMITS_DEG)
+        for index, requested in enumerate(requested_velocities):
+            measured = joint_angles[index]
+            if not requested:
+                if index in self._active_joints:
+                    target_joint_angles[index] = measured
+                continue
+
+            current = self._jog_velocities[index]
+            target = previous_targets[index]
+            if current * requested < 0.0:
+                # Discard the old lead before ramping in the opposite direction.
+                current = 0.0
+                target = measured
+            velocity = self._ramp_velocity(current, requested, elapsed)
+            jog_velocities[index] = velocity
+            target_joint_angles[index] = self._advance_joint_target(
+                target, measured, velocity * elapsed
+            )
+
         target_joint_angles = [
             min(upper, max(lower, target))
             for target, (lower, upper) in zip(target_joint_angles, self.JOINT_LIMITS_DEG)
@@ -293,6 +332,7 @@ class ArmController(Node):
             return
         self._target_joint_angles = target_joint_angles
         self._active_joints = active_joints
+        self._jog_velocities = jog_velocities
 
 
     def publish_joint_states(self, joint_angles_rad: Sequence[float]) -> None:
